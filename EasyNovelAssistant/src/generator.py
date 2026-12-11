@@ -43,7 +43,8 @@ class Generator:
             result = self.ctx.kobold_cpp.launch_server()
             if result is not None:
                 print(result)
-        else:
+            model_name = self.ctx.kobold_cpp.get_model()
+        if model_name is not None:
             self.enabled = True
             self.ctx.form.update_title()
 
@@ -76,7 +77,7 @@ class Generator:
                 else:
                     input_text = self.generate_job.args["input_text"]
                     if (
-                        self.ctx.kobold_cpp.backend != "hypura"
+                        self.ctx.kobold_cpp.backend not in ("hypura", "strata")
                         and not self.ctx.kobold_cpp.formats_prompt_for_generate(input_text)
                     ):
                         result = self._get_last_line(input_text) + result
@@ -84,15 +85,15 @@ class Generator:
                 self.generate_job = None
             elif self.generate_job.canceled():
                 self.generate_job = None
-            elif self.ctx.kobold_cpp.backend == "hypura":
+            elif self.ctx.kobold_cpp.backend in ("hypura", "strata"):
                 self._drain_stream_buffer()
 
-            if self.ctx.kobold_cpp.backend != "hypura" and self.check_job is None:
+            if self.ctx.kobold_cpp.backend not in ("hypura", "strata") and self.check_job is None:
                 now_time = time.perf_counter()
                 if now_time - self.pre_check_time > self.ctx["check_interval"]:
                     self.check_job = self.check_queue.push(self._check)
                     self.pre_check_time = now_time
-            elif self.ctx.kobold_cpp.backend != "hypura" and self.check_job.successful():
+            elif self.ctx.kobold_cpp.backend not in ("hypura", "strata") and self.check_job.successful():
                 result = self.check_job.result
                 if result is not None:
                     if self.generate_job is not None:
@@ -128,7 +129,7 @@ class Generator:
                             self.ctx.form.gen_area.set_text(result)
                         self.gen_area_text = result
                 self.check_job = None
-            elif self.ctx.kobold_cpp.backend != "hypura" and self.check_job.canceled():
+            elif self.ctx.kobold_cpp.backend not in ("hypura", "strata") and self.check_job.canceled():
                 self.check_job = None
         else:
             if self.generate_job is not None:
@@ -277,7 +278,7 @@ class Generator:
         self._auto_image(text)
 
     def _generate(self, input_text):
-        if self.ctx.kobold_cpp.backend == "hypura":
+        if self.ctx.kobold_cpp.is_stream_backend():
             return self.ctx.kobold_cpp.generate_stream(input_text, on_token=self._on_stream_token)
         return self.ctx.kobold_cpp.generate(input_text)
 

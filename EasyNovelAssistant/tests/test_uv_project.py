@@ -1,4 +1,8 @@
-import tomllib
+import pytest
+
+# tomllib は Python 3.11+ にのみ入っている。Python 3.10 では
+# プロジェクト自体は動くので、このテスト群だけ読み飛ばす。
+tomllib = pytest.importorskip("tomllib", reason="tomllib は Python 3.11 以降で利用可能")
 from pathlib import Path
 
 

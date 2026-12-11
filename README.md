@@ -1,4 +1,4 @@
-﻿# EasyNovelAssistant
+# EasyNovelAssistant
 
 軽量で規制も検閲もない日本語ローカル LLM『[LightChatAssistant-TypeB](https://huggingface.co/Sdff-Ltba/LightChatAssistant-TypeB-2x7B-GGUF)』による、簡単なノベル生成アシスタントです。  
 ローカル特権の永続生成 Generate forever で、当たりガチャを積み上げます。読み上げにも対応。
@@ -94,12 +94,18 @@
 
 ### LLM バックエンド切り替え
 
-`設定` メニューから LLM バックエンドを `KoboldCpp` と `Hypura` で切り替えられます。
+`設定` メニューから LLM バックエンドを `KoboldCpp` と `Hypura`、`Strata` で切り替えられます。
 
 - `KoboldCpp`: 従来どおり `KoboldCpp/koboldcpp.exe` を使います。
 - `Hypura`: `hypura koboldcpp <model>` の互換モードで起動します。
 - `Hypura` を使う場合は、`設定 -> Hypura 実行ファイル` に `hypura.exe` のパスを入れるか、`PATH` から `hypura` を見つけられる状態にしてください。
 - `Hypura` 選択中は `モデル -> GGUFファイルをHypuraにアタッチ...` から任意の `.gguf` を元パスのまま起動対象にできます。
+- `Strata`: [zapabob/Strata](https://github.com/zapabob/Strata) (Python 3.10以上) を KoboldCpp の代わりに使います。
+	- `EasyNovelAssistant` は内部で KoboldCpp API 互換ブリッジ (`EasyNovelAssistant/src/strata_backend.py`) を `koboldcpp_port` (既定 5001) で立て、生成を Strata の OpenAI 互換 API へ中継します。
+	- 起動済みの Strata サーバーがあれば ready ファイル (`%LOCALAPPDATA%\Strata\runtime\*.ready.json`) から自動検出します。`設定 -> Strata 接続先URL` で明示指定もできます。
+	- サーバーが起動していない場合は `設定 -> Strata プロファイル` で指定した run config json (`%LOCALAPPDATA%\Strata\install\*.json`) を使って `strata serve` を起動します。`設定 -> Strata 実行ファイル` が未設定なら `PATH` から `strata` を探します。
+	- Strata サーバーが API キーを要求する場合は `設定 -> Strata APIキー` を設定してください。キー未設定のプロファイルからは自動生成キー入りの派生プロファイル (`*-ena.json`) を作って起動します。
+	- 単体でブリッジだけを使う場合は `python EasyNovelAssistant/src/strata_backend.py --listen-port 5001 --upstream http://127.0.0.1:8095` を実行します。
 
 ### 自動画像生成
 

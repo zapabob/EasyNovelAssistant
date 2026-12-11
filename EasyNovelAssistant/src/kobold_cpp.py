@@ -4,15 +4,35 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import webbrowser
 from sys import platform
 
 import requests
 from path import Path
 
+from strata_backend import (
+    DEFAULT_STRATA_PORT,
+    StrataKoboldBridge,
+    build_strata_serve_command,
+    discover_running_server,
+    list_strata_profiles,
+    normalize_base_url,
+    prepare_serve_profile,
+    resolve_strata_command,
+    resolve_strata_profile,
+    strata_install_dir,
+)
+
 
 KOBOLDCPP_BACKEND = "koboldcpp"
 HYPURA_BACKEND = "hypura"
+STRATA_BACKEND = "strata"
+STRATA_DEFAULT_READY_TIMEOUT = 300.0
+MODEL_QUERY_TIMEOUT = 5.0
+CHECK_RETRY_BUDGET = 1.0
+CHECK_RETRY_INTERVAL = 0.05
+STREAM_BACKENDS = (HYPURA_BACKEND, STRATA_BACKEND)
 HYPURA_MIN_TEMP_FREE_BYTES = 8 * 1024 * 1024 * 1024
 HYPURA_TEMP_DIR_ENV = "HYPURA_TEMP_DIR"
 DEFAULT_LLM_NAME = "[元祖] LightChatAssistant-TypeB-2x7B-IQ4_XS"
@@ -39,6 +59,8 @@ def normalize_backend_name(raw_backend):
     backend = str(raw_backend).strip().lower()
     if backend == HYPURA_BACKEND:
         return HYPURA_BACKEND
+    if backend == STRATA_BACKEND:
+        return STRATA_BACKEND
     return KOBOLDCPP_BACKEND
 
 
@@ -46,6 +68,8 @@ def display_backend_name(raw_backend):
     backend = normalize_backend_name(raw_backend)
     if backend == HYPURA_BACKEND:
         return "Hypura"
+    if backend == STRATA_BACKEND:
+        return "Strata"
     return "KoboldCpp"
 
 
@@ -197,6 +221,7 @@ popd
         self.abort_url = f"{self.base_url}/api/extra/abort"
         self.backend = normalize_backend_name(ctx["llm_backend"])
         self.model_name = None
+        self._strata_bridge = None
 
         self._prepare_llm_entries()
 
@@ -251,6 +276,11 @@ popd
         normalized = normalize_backend_name(backend)
         self.ctx["llm_backend"] = normalized
         self.backend = normalized
+        if normalized != STRATA_BACKEND:
+            self._stop_strata_bridge()
+
+    def is_stream_backend(self):
+        return self.backend in STREAM_BACKENDS
 
     def display_backend_name(self, backend=None):
         if backend is None:
@@ -339,8 +369,12 @@ popd
         return shutil.which("hypura")
 
     def get_model(self):
+        # koboldcpp_command_timeout (既定 0.05) は check/abort のポーリング用。
+        # get_model は起動直後などの 1 回きりの照会なので、ブリッジが上流へ
+        # 同期的に問い合わせる時間 (数秒) にも耐える長めのタイムアウトを使う。
+        timeout = max(MODEL_QUERY_TIMEOUT, float(self.ctx["koboldcpp_command_timeout"] or 0.0))
         try:
-            response = requests.get(self.model_url, timeout=self.ctx["koboldcpp_command_timeout"])
+            response = requests.get(self.model_url, timeout=timeout)
             if response.status_code == 200:
                 payload = response.json()
                 result = payload.get("result")
@@ -472,6 +506,200 @@ popd
 
         return None
 
+    # --- Strata (zapabob/Strata) バックエンド ----------------------------
+
+    def _stop_strata_bridge(self):
+        bridge = self._strata_bridge
+        if bridge is not None:
+            try:
+                bridge.stop()
+            except Exception:
+                pass
+            self._strata_bridge = None
+
+    def _resolve_strata_upstream(self):
+        """接続先 Strata サーバーの URL と API キーを決める。
+
+        戻り値は (base_url, api_key, explicit)。explicit は接続先を設定で
+        指定した場合 True、ready ファイルからの自動検出なら False。
+        """
+        api_key = str(self.ctx["strata_api_key"] or "").strip()
+        base_url = normalize_base_url(self.ctx["strata_base_url"])
+        if base_url is not None:
+            return base_url, api_key, True
+
+        discovered = discover_running_server()
+        if discovered is not None:
+            return discovered, api_key, False
+        return None, api_key, False
+
+    def _strata_upstream_state(self, base_url, api_key):
+        headers = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            response = requests.get(f"{base_url}/v1/models", headers=headers, timeout=5)
+        except Exception:
+            return "down"
+        if response.status_code == 200:
+            return "ready"
+        if response.status_code == 401:
+            return "unauthorized"
+        return "down"
+
+    def _ensure_strata_bridge(self, base_url, api_key):
+        bridge = self._strata_bridge
+        if bridge is not None and bridge.is_running():
+            if normalize_base_url(bridge.upstream) == normalize_base_url(base_url) and (
+                bridge.api_key or ""
+            ) == (api_key or ""):
+                return None
+            self._stop_strata_bridge()
+
+        listen_host = self.ctx["koboldcpp_host"] or "127.0.0.1"
+        listen_port = int(self.ctx["koboldcpp_port"] or 5001)
+        bridge = StrataKoboldBridge(
+            upstream=base_url,
+            api_key=api_key,
+            listen_host=listen_host,
+            listen_port=listen_port,
+        )
+        try:
+            bridge.start()
+        except OSError as error:
+            self._strata_bridge = None
+            return f"Strata ブリッジを起動できませんでした (ポート {listen_port}): {error}"
+        self._strata_bridge = bridge
+        return None
+
+    def _start_strata_serve(self):
+        command_head, cwd = resolve_strata_command(self.ctx["strata_path"])
+        if command_head is None:
+            return (
+                "strata コマンドが見つかりません。\n"
+                "設定メニューで Strata 実行ファイル (strata.cmd など) を設定するか、"
+                "PATH に strata を追加してください。"
+            )
+
+        profile = resolve_strata_profile(self.ctx["strata_profile"])
+        if profile is None:
+            configured = str(self.ctx["strata_profile"] or "").strip()
+            hint = f"設定値: {configured}\n" if configured else ""
+            known = list_strata_profiles()
+            examples = "\n".join(f"  - {name}" for name in known[:5])
+            return (
+                "Strata のモデルプロファイル (run config json) が見つかりません。\n"
+                f"{hint}"
+                "設定メニューで Strata プロファイルを設定してください。\n"
+                f"既定の配置先: {strata_install_dir()}"
+                + (f"\n例:\n{examples}" if examples else "")
+            )
+
+        host = "127.0.0.1"
+        port = int(self.ctx["strata_port"] or DEFAULT_STRATA_PORT)
+
+        # Strata の API キーは run config json の "api_key" で指定される
+        # (環境変数では渡せない)。なければ派生プロファイルに注入する。
+        serve_profile, api_key, warning = prepare_serve_profile(
+            profile, preferred_key=str(self.ctx["strata_api_key"] or "").strip()
+        )
+        if warning:
+            print(f"[Strata] {warning}")
+        if api_key:
+            self.ctx["strata_api_key"] = api_key
+
+        command = build_strata_serve_command(command_head, serve_profile, host, port)
+
+        popen_kwargs = {"cwd": cwd or os.getcwd(), "env": os.environ.copy()}
+        if platform == "win32" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+
+        try:
+            subprocess.Popen(command, **popen_kwargs)
+        except Exception as error:
+            return f"Strata サーバーの起動に失敗しました。\n{error}"
+
+        print(f"[Strata] サーバーを起動しました: {' '.join(command)}")
+        return None
+
+    def _wait_for_strata_model(self, base_url, api_key):
+        bridge = self._strata_bridge
+        if bridge is None:
+            return None
+
+        state = self._strata_upstream_state(base_url, api_key)
+        if state == "unauthorized":
+            return (
+                "Strata サーバーは API キーを要求しています。\n"
+                "設定メニューで Strata APIキーを設定してください。\n"
+                f"接続先: {base_url}"
+            )
+        if state == "ready":
+            bridge.refresh_model(timeout=5.0)
+            return None
+
+        timeout = float(self.ctx["strata_ready_timeout"] or STRATA_DEFAULT_READY_TIMEOUT)
+        started = time.monotonic()
+        deadline = started + timeout
+        last_print = 0.0
+        while time.monotonic() < deadline:
+            if bridge.refresh_model(timeout=3.0) is not None:
+                return None
+            now = time.monotonic()
+            if now - last_print >= 30.0:
+                last_print = now
+                print(f"[Strata] モデルのロード待機中... ({int(now - started)} 秒経過)")
+            time.sleep(2.0)
+
+        return (
+            "Strata サーバーは起動しましたが、モデルのロードを確認できませんでした。\n"
+            "サーバーのコンソールを確認し、ロード完了後に生成を開始してください。\n"
+            f"接続先: {base_url}"
+        )
+
+    def _launch_strata(self):
+        base_url, api_key, explicit = self._resolve_strata_upstream()
+
+        if base_url is None:
+            serve_error = self._start_strata_serve()
+            if serve_error is not None:
+                return serve_error
+            port = int(self.ctx["strata_port"] or DEFAULT_STRATA_PORT)
+            base_url = f"http://127.0.0.1:{port}"
+            api_key = str(self.ctx["strata_api_key"] or "").strip()
+        else:
+            state = self._strata_upstream_state(base_url, api_key)
+            if state == "down":
+                # ready ファイルが古いだけの可能性があるため、自分でサーバーを起動する
+                serve_error = self._start_strata_serve()
+                if serve_error is not None:
+                    return serve_error
+                port = int(self.ctx["strata_port"] or DEFAULT_STRATA_PORT)
+                base_url = f"http://127.0.0.1:{port}"
+                api_key = str(self.ctx["strata_api_key"] or "").strip()
+            elif state == "unauthorized":
+                if explicit or api_key:
+                    return (
+                        "Strata サーバーは API キーを要求しています。\n"
+                        "設定メニューで Strata APIキーを設定するか、接続先を確認してください。\n"
+                        f"接続先: {base_url}"
+                    )
+                # 自動検出した他アプリのサーバーはキーが分からないため、
+                # 自分で Strata サーバーを起動してそちらに繋ぐ。
+                print(f"[Strata] {base_url} は API キーを要求するため、自分でサーバーを起動します。")
+                serve_error = self._start_strata_serve()
+                if serve_error is not None:
+                    return serve_error
+                port = int(self.ctx["strata_port"] or DEFAULT_STRATA_PORT)
+                base_url = f"http://127.0.0.1:{port}"
+                api_key = str(self.ctx["strata_api_key"] or "").strip()
+
+        bridge_error = self._ensure_strata_bridge(base_url, api_key)
+        if bridge_error is not None:
+            return bridge_error
+
+        return self._wait_for_strata_model(base_url, api_key)
+
     def launch_server(self):
         loaded_model = self.get_model()
         if loaded_model is not None:
@@ -479,6 +707,9 @@ popd
                 f"{loaded_model} がすでにロード済みです。\n"
                 "モデルサーバーのコマンドプロンプトを閉じてからロードしてください。"
             )
+
+        if self.backend == STRATA_BACKEND:
+            return self._launch_strata()
 
         llm_name, llm, error = self._ensure_selected_model()
         if error is not None:
@@ -563,7 +794,7 @@ popd
         return None
 
     def generate_stream(self, text, on_token=None):
-        if self.backend != HYPURA_BACKEND:
+        if self.backend not in STREAM_BACKENDS:
             result = self.generate(text)
             if result and on_token is not None:
                 on_token(result)
@@ -593,6 +824,9 @@ popd
                     payload = json.loads(line_stripped)
                 except json.JSONDecodeError:
                     continue
+                if isinstance(payload, dict) and payload.get("error"):
+                    print(f"[失敗] KoboldCpp.generate_stream(): {payload['error']}")
+                    return None
                 token = payload.get("token")
                 if not token:
                     continue
@@ -613,14 +847,21 @@ popd
         return None
 
     def check(self):
-        try:
-            response = requests.get(self.check_url, timeout=self.ctx["koboldcpp_command_timeout"])
-            if response.status_code == 200:
-                return clean_generated_text(response.json()["results"][0]["text"])
-            print(f"[失敗] KoboldCpp.check(): {response.text}")
-        except Exception:
-            pass
-        return None
+        timeout = float(self.ctx["koboldcpp_command_timeout"] or 0.0)
+        deadline = time.monotonic() + CHECK_RETRY_BUDGET
+        while True:
+            try:
+                response = requests.get(self.check_url, timeout=timeout)
+                if response.status_code == 200:
+                    return clean_generated_text(response.json()["results"][0]["text"])
+                print(f"[失敗] KoboldCpp.check(): {response.text}")
+                return None
+            except Exception:
+                # 短いタイムアウト (koboldcpp_command_timeout 既定 0.05 秒) は
+                # 応答が遅いだけで捨てない。予算内で数回取り直す。
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(CHECK_RETRY_INTERVAL)
 
     def abort(self):
         try:

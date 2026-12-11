@@ -1,6 +1,8 @@
-﻿import tkinter as tk
+import tkinter as tk
 import tkinter.font as font
-from tkinter import simpledialog
+from tkinter import messagebox, simpledialog
+
+from strata_backend import DEFAULT_STRATA_PORT
 
 
 class SettingMenu:
@@ -42,11 +44,48 @@ class SettingMenu:
             value="hypura",
             command=lambda: self._set_backend("hypura"),
         )
+        backend_menu.add_radiobutton(
+            label="Strata",
+            variable=self.backend_var,
+            value="strata",
+            command=lambda: self._set_backend("strata"),
+        )
 
         hypura_path = self.ctx["hypura_path"] or "(PATH を使用)"
         self.menu.add_command(
             label=f"Hypura 実行ファイル: {hypura_path}",
             command=self._set_hypura_path,
+        )
+
+        strata_path = self.ctx["strata_path"] or "(PATH を使用)"
+        self.menu.add_command(
+            label=f"Strata 実行ファイル: {strata_path}",
+            command=self._set_strata_path,
+        )
+
+        strata_profile = self.ctx["strata_profile"] or "(未設定)"
+        self.menu.add_command(
+            label=f"Strata プロファイル: {strata_profile}",
+            command=self._set_strata_profile,
+        )
+
+        strata_base_url = self.ctx["strata_base_url"] or "(自動検出)"
+        self.menu.add_command(
+            label=f"Strata 接続先URL: {strata_base_url}",
+            command=self._set_strata_base_url,
+        )
+
+        strata_api_key = "設定済み" if self.ctx["strata_api_key"] else "(なし)"
+        self.menu.add_command(
+            label=f"Strata APIキー: {strata_api_key}",
+            command=self._set_strata_api_key,
+        )
+
+        strata_port = self.ctx["strata_port"]
+        strata_port_label = strata_port if strata_port else f"(既定: {DEFAULT_STRATA_PORT})"
+        self.menu.add_command(
+            label=f"Strata サーバーポート: {strata_port_label}",
+            command=self._set_strata_port,
         )
 
         self.menu.add_separator()
@@ -129,4 +168,96 @@ class SettingMenu:
             return
 
         self.ctx["hypura_path"] = hypura_path.strip()
+        self.form.update_title()
+
+    def _set_strata_path(self):
+        current = self.ctx["strata_path"] or ""
+        strata_path = simpledialog.askstring(
+            "Strata 実行ファイル設定",
+            "Strata 実行ファイルのパスを入力してください。\n"
+            "strata.cmd / strata.py などのパスや、それらを含むフォルダを指定できます。\n"
+            "空欄にすると PATH 上の strata を使います。",
+            initialvalue=current,
+            parent=self.form.win,
+        )
+        if strata_path is None:
+            return
+
+        self.ctx["strata_path"] = strata_path.strip()
+        self.form.update_title()
+
+    def _set_strata_profile(self):
+        current = self.ctx["strata_profile"] or ""
+        strata_profile = simpledialog.askstring(
+            "Strata プロファイル設定",
+            "`strata serve --profile` に渡す run config json を指定してください。\n"
+            "ファイル名だけを指定した場合は\n"
+            "%LOCALAPPDATA%\\Strata\\install の中から探します。",
+            initialvalue=current,
+            parent=self.form.win,
+        )
+        if strata_profile is None:
+            return
+
+        self.ctx["strata_profile"] = strata_profile.strip()
+        self.form.update_title()
+
+    def _set_strata_base_url(self):
+        current = self.ctx["strata_base_url"] or ""
+        strata_base_url = simpledialog.askstring(
+            "Strata 接続先URL設定",
+            "起動済み Strata サーバーの OpenAI 互換 API の URL を入力してください。\n"
+            "例: http://127.0.0.1:8095\n"
+            "空欄にすると ready ファイルから起動中のサーバーを自動検出します。",
+            initialvalue=current,
+            parent=self.form.win,
+        )
+        if strata_base_url is None:
+            return
+
+        self.ctx["strata_base_url"] = strata_base_url.strip()
+        self.form.update_title()
+
+    def _set_strata_api_key(self):
+        current = self.ctx["strata_api_key"] or ""
+        strata_api_key = simpledialog.askstring(
+            "Strata APIキー設定",
+            "Strata サーバーが要求する API キーを入力してください。\n"
+            "サーバー側で API キーを設定していない場合は空欄のままで構いません。",
+            initialvalue=current,
+            parent=self.form.win,
+        )
+        if strata_api_key is None:
+            return
+
+        self.ctx["strata_api_key"] = strata_api_key.strip()
+        self.form.update_title()
+
+    def _set_strata_port(self):
+        current = self.ctx["strata_port"]
+        strata_port = simpledialog.askstring(
+            "Strata サーバーポート設定",
+            "自分で Strata サーバーを起動するときのポート番号を入力してください。\n"
+            "空欄にすると既定値を使います。",
+            initialvalue=current if current is not None else "",
+            parent=self.form.win,
+        )
+        if strata_port is None:
+            return
+
+        strata_port = strata_port.strip()
+        if strata_port == "":
+            self.ctx["strata_port"] = None
+            self.form.update_title()
+            return
+
+        try:
+            self.ctx["strata_port"] = int(strata_port)
+        except ValueError:
+            messagebox.showerror(
+                "Strata サーバーポート設定",
+                "ポート番号は整数で入力してください。",
+                parent=self.form.win,
+            )
+            return
         self.form.update_title()
